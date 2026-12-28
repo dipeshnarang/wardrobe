@@ -59,6 +59,18 @@ export class HarnessOrchestrator {
     this.claims.close();
   }
 
+  private log(message: string): void {
+    const safeMessage = redact(message)
+      .replace(/\u001B\[[0-?]*[ -/]*[@-~]/g, "")
+      .replace(/[\u0000-\u001F\u007F]+/g, " ");
+    console.log(`[harness ${new Date().toISOString()}] ${safeMessage}`);
+  }
+
+  private ticketLabel(item: ProjectItem): string {
+    const title = redact(item.title).replace(/[\r\n\t]+/g, " ").trim().slice(0, 160);
+    return `#${item.issueNumber ?? "?"}${title ? ` ${JSON.stringify(title)}` : ""}`;
+  }
+
   private async preflight(): Promise<string> {
     const workspace = new WorkspaceManager(this.root);
     await workspace.headSha();
@@ -108,12 +120,20 @@ export class HarnessOrchestrator {
   }
 
   async runIssue(issueNumber: number, dryRun = false): Promise<RunDecision> {
+    this.log(`Checking ticket #${issueNumber}${dryRun ? " (dry run)" : ""}.`);
     const repository = await this.preflight();
     const project = await this.github.loadProject();
     const item = project.items.find((candidate) => candidate.issueNumber === issueNumber);
     if (!item) throw new Error(`issue #${issueNumber} is not in the configured project`);
     const initialDecision = this.decision(item, repository, "pick");
-    if (dryRun || !initialDecision.eligible) return { ...initialDecision, dryRun };
+    if (!initialDecision.eligible) {
+      this.log(`Skipping ${this.ticketLabel(item)}: ${initialDecision.reasons.join(", ")}.`);
+      return { ...initialDecision, dryRun };
+    }
+    if (dryRun) {
+      this.log(`Would pick up ${this.ticketLabel(item)} (execution agent: ${item.executionAgent}).`);
+      return { ...initialDecision, dryRun };
+    }
 
     const provider = normalizeProvider(item.executionAgent);
     if (!provider) return { ...initialDecision, eligible: false, reasons: ["execution-agent-not-allowed"], dryRun: false };
@@ -132,7 +152,11 @@ export class HarnessOrchestrator {
       processId: process.pid,
       workerHost: os.hostname(),
     });
-    if (!claim.acquired) return { ...initialDecision, eligible: false, reasons: [claim.reason ?? "claim-unavailable"], dryRun: false };
+    if (!claim.acquired) {
+      this.log(`Could not pick up ${this.ticketLabel(item)}: ${claim.reason ?? "claim-unavailable"}.`);
+      return { ...initialDecision, eligible: false, reasons: [claim.reason ?? "claim-unavailable"], dryRun: false };
+    }
+    this.log(`Picked up ${this.ticketLabel(item)} with ${provider}; run ${runId}.`);
 
     let worktreePath: string | null = null;
     let runDirectory = path.resolve(this.root, ".harness", "runs", runId);
@@ -148,11 +172,13 @@ export class HarnessOrchestrator {
       assertTransition(freshItem.status, this.config.active_status);
       await this.github.setStatus(item.id, this.config.active_status);
       statusChanged = true;
+      this.log(`Moved ${this.ticketLabel(item)} from ${freshItem.status} to ${this.config.active_status}.`);
       await this.github.setText(item.id, "Execution Run", runId);
       await this.github.setNumber(item.id, "Retry Count", 0);
       const workspace = new WorkspaceManager(this.root);
       const created = await workspace.create(runId, `origin/${this.config.pr.base_branch}`);
       worktreePath = created.path;
+      this.log(`Created isolated branch ${created.branch} for ${this.ticketLabel(item)}.`);
       runDirectory = path.join(worktreePath, ".harness", "runs", runId);
       fs.mkdirSync(runDirectory, { recursive: true });
       this.claims.updateRun(item.id, runId, { branch: created.branch });
@@ -185,6 +211,7 @@ export class HarnessOrchestrator {
         this.claims.updateRun(item.id, runId, { currentGate: role, retryCount });
         await this.github.setNumber(item.id, "Retry Count", retryCount);
         this.claims.recordAudit(runId, item.id, "gate_started", redact(role), Date.now());
+        this.log(`Started ${role} for ${this.ticketLabel(item)} (retry ${retryCount}).`);
         const verdict = enforceSecurityPolicy(await this.providers.run(provider, {
           ...issueInput,
           role,
@@ -192,6 +219,7 @@ export class HarnessOrchestrator {
           context: extra ? providerContext(extra) : context,
         }), this.config.security);
         this.claims.recordAudit(runId, item.id, "gate_finished", JSON.stringify({ role, verdict: verdict.verdict, summary: redact(verdict.summary) }), Date.now());
+        this.log(`Finished ${role} for ${this.ticketLabel(item)}: ${verdict.verdict}${verdict.summary ? ` — ${verdict.summary}` : ""}`);
         return verdict;
       };
       const runPair = async (pair: readonly [Role, Role]): Promise<void> => {
@@ -201,6 +229,7 @@ export class HarnessOrchestrator {
           if (failed(producer)) {
             if (attempt >= this.config.max_retries) throw new Error(`${pair[0]} failed after ${attempt} corrections: ${producer.summary}`);
             retryCount += 1;
+            this.log(`Retrying ${pair[0]} for ${this.ticketLabel(item)} after a failed verdict (attempt ${retryCount}).`);
             previous = producer.summary;
             continue;
           }
@@ -208,6 +237,7 @@ export class HarnessOrchestrator {
           if (!failed(review)) return;
           if (attempt >= this.config.max_retries) throw new Error(`${pair[1]} failed after ${attempt} corrections: ${review.summary}`);
           retryCount += 1;
+          this.log(`Retrying ${pair[0]} for ${this.ticketLabel(item)} after ${pair[1]} feedback (attempt ${retryCount}).`);
           previous = review.summary;
         }
       };
@@ -231,6 +261,7 @@ export class HarnessOrchestrator {
           if (used >= this.config.max_retries) throw new Error(`${role} failed after ${used} corrections: ${verdict.summary}`);
           gateRetries.set(role, used + 1);
           retryCount += 1;
+          this.log(`Retrying implementation from ${target} for ${this.ticketLabel(item)} after ${role} feedback (attempt ${retryCount}).`);
           correction = verdict.summary;
           index = Math.max(0, IMPLEMENTATION_SEQUENCE.indexOf(target));
         }
@@ -246,8 +277,10 @@ export class HarnessOrchestrator {
           maxOutputBytes: this.config.max_process_output_bytes,
         });
         if (stageChanges.code !== 0) throw new Error(`could not stage changes for verification: ${errorText(stageChanges.stderr || stageChanges.stdout)}`);
+        this.log(`Running deterministic checks for ${this.ticketLabel(item)} (attempt ${attempt + 1}).`);
         const stage = await runVerification(this.config, { cwd: worktreePath, runDirectory, baseRef });
         verification = stage;
+        for (const check of stage.checks) this.log(`Check ${check.name} for ${this.ticketLabel(item)}: ${check.passed ? "passed" : "failed"}${check.summary ? ` — ${check.summary}` : ""}`);
         if (stage.passed) break;
         if (attempt >= this.config.max_retries) throw new Error(`deterministic checks failed after ${attempt} corrections`);
         retryCount += 1;
@@ -268,9 +301,11 @@ export class HarnessOrchestrator {
       const checksums = fs.readdirSync(runDirectory).filter((name) => name.endsWith(".md") || name.endsWith(".json"));
       fs.writeFileSync(path.join(runDirectory, "artifact-index.json"), `${JSON.stringify(checksums.sort(), null, 2)}\n`);
       const committed = await workspace.commit(worktreePath, `feat(#${issueNumber}): ${item.title}`);
+      this.log(`Committed implementation for ${this.ticketLabel(item)} as ${committed}; pushing ${created.branch}.`);
       await workspace.push(worktreePath, created.branch);
       this.claims.updateRun(item.id, runId, { currentGate: "draft-pr" });
       const pullRequest = await this.github.createDraftPullRequest({ title: item.title, body: prBody, branch: created.branch });
+      this.log(`Opened draft PR for ${this.ticketLabel(item)}: ${pullRequest}.`);
       const prMatch = /\/pull\/(\d+)/.exec(pullRequest);
       if (!prMatch) throw new Error("GitHub did not return a draft pull request URL");
       this.claims.markPullRequest(item.id, runId, pullRequest);
@@ -279,10 +314,12 @@ export class HarnessOrchestrator {
       await this.github.setText(item.id, "Execution Run", runId);
       assertTransition(this.config.active_status, this.config.review_status);
       await this.github.setStatus(item.id, this.config.review_status);
+      this.log(`Moved ${this.ticketLabel(item)} from ${this.config.active_status} to ${this.config.review_status}.`);
       this.claims.recordAudit(runId, item.id, "completed", JSON.stringify({ pullRequest, commit: committed, branch: created.branch }), Date.now());
       return { ...initialDecision, eligible: true, reasons: [], dryRun: false, runId, pullRequest };
     } catch (error) {
       const summary = errorText(error);
+      this.log(`Run ${runId} for ${this.ticketLabel(item)} is blocked: ${summary}`);
       const failDir = runDirectory;
       fs.mkdirSync(failDir, { recursive: true });
       fs.writeFileSync(path.join(failDir, "failure.md"), `# Harness run blocked\n\n${summary}\n`);
@@ -292,6 +329,7 @@ export class HarnessOrchestrator {
         if (statusChanged) {
           assertTransition(this.config.active_status, this.config.failure_status);
           await this.github.setStatus(item.id, this.config.failure_status);
+          this.log(`Moved ${this.ticketLabel(item)} from ${this.config.active_status} to ${this.config.failure_status}.`);
         }
         await this.github.setText(item.id, "PR Link / failure summary", summary);
         await this.github.setText(item.id, "Execution Run", runId);
@@ -311,13 +349,17 @@ export class HarnessOrchestrator {
         }
         try {
           await new WorkspaceManager(this.root).remove(runId);
+          this.log(`Removed isolated worktree for ${this.ticketLabel(item)}.`);
         } catch (cleanupError) {
           fs.appendFileSync(path.join(rootRunDirectory, "failure.md"), `\nWorktree cleanup failed: ${errorText(cleanupError)}\n`);
         }
       }
       try {
         const active = this.claims.get(item.id);
-        if (active?.state === "active" && active.runId === runId) this.claims.release(item.id, runId, Date.now());
+        if (active?.state === "active" && active.runId === runId) {
+          this.claims.release(item.id, runId, Date.now());
+          this.log(`Released claim for ${this.ticketLabel(item)} (run ${runId}).`);
+        }
       } catch {
         // Preserve the claim for explicit recovery when release state is uncertain.
       }
@@ -325,16 +367,25 @@ export class HarnessOrchestrator {
   }
 
   async pollOnce(dryRun = false): Promise<RunDecision[]> {
+    this.log(`Checking GitHub Project for eligible tickets${dryRun ? " (dry run)" : ""}.`);
     const repository = await this.preflight();
     const project = await this.github.loadProject();
     const evaluated = project.items.map((item) => ({ item, decision: this.decision(item, repository, "pick") }));
+    const eligibleCount = evaluated.filter(({ decision }) => decision.eligible).length;
+    this.log(`Found ${project.items.length} project tickets; ${eligibleCount} eligible, ${project.items.length - eligibleCount} skipped.`);
+    for (const { item, decision } of evaluated) {
+      this.log(`${decision.eligible ? "Eligible" : "Skipping"} ${this.ticketLabel(item)} (status: ${item.status}, agent: ${item.executionAgent})${decision.reasons.length ? `: ${decision.reasons.join(", ")}` : "."}`);
+    }
     if (dryRun) return evaluated.map(({ decision }) => ({ ...decision, dryRun: true }));
     const eligible = evaluated
       .filter(({ decision }) => decision.eligible)
       .sort((a, b) => (a.item.issueNumber ?? 0) - (b.item.issueNumber ?? 0));
     const results: RunDecision[] = [];
     for (const { item } of eligible) {
-      if (this.claims.countActive(Date.now()) >= this.config.concurrency) break;
+      if (this.claims.countActive(Date.now()) >= this.config.concurrency) {
+        this.log(`Concurrency limit (${this.config.concurrency}) reached; leaving remaining eligible tickets for a later poll.`);
+        break;
+      }
       if (item.issueNumber === null) continue;
       results.push(await this.runIssue(item.issueNumber));
     }
@@ -343,10 +394,16 @@ export class HarnessOrchestrator {
 
   async poll(input: { once: boolean; dryRun?: boolean; intervalSeconds?: number; signal?: AbortSignal }): Promise<void> {
     const intervalMs = (input.intervalSeconds ?? this.config.poll_seconds) * 1000;
+    this.log(`Poller started (interval ${intervalMs / 1000}s${input.once ? ", once" : ""}${input.dryRun ? ", dry run" : ""}).`);
     while (!input.signal?.aborted) {
       const results = await this.pollOnce(input.dryRun === true);
       for (const result of results) process.stdout.write(`${JSON.stringify(result)}\n`);
-      if (input.once) return;
+      if (results.length === 0) this.log("No tickets were picked up in this poll cycle.");
+      if (input.once) {
+        this.log("Single poll cycle finished.");
+        return;
+      }
+      this.log(`Next check in ${intervalMs / 1000}s.`);
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, intervalMs);
         input.signal?.addEventListener("abort", () => {
@@ -355,6 +412,7 @@ export class HarnessOrchestrator {
         }, { once: true });
       });
     }
+    this.log("Poller stopped.");
   }
 
   async recoverExpired(confirmInactive = false): Promise<{ recovered: number; deferred: number }> {
