@@ -371,12 +371,13 @@ export class HarnessOrchestrator {
     const repository = await this.preflight();
     const project = await this.github.loadProject();
     const evaluated = project.items.map((item) => ({ item, decision: this.decision(item, repository, "pick") }));
-    const eligibleCount = evaluated.filter(({ decision }) => decision.eligible).length;
-    this.log(`Found ${project.items.length} project tickets; ${eligibleCount} eligible, ${project.items.length - eligibleCount} skipped.`);
-    for (const { item, decision } of evaluated) {
+    const inFlight = evaluated.filter(({ item }) => item.status === this.config.trigger_status || item.status === this.config.active_status);
+    const eligibleCount = inFlight.filter(({ decision }) => decision.eligible).length;
+    this.log(`Found ${inFlight.length} tickets in ${this.config.trigger_status} or ${this.config.active_status}; ${eligibleCount} eligible for pickup.`);
+    for (const { item, decision } of inFlight) {
       this.log(`${decision.eligible ? "Eligible" : "Skipping"} ${this.ticketLabel(item)} (status: ${item.status}, agent: ${item.executionAgent})${decision.reasons.length ? `: ${decision.reasons.join(", ")}` : "."}`);
     }
-    if (dryRun) return evaluated.map(({ decision }) => ({ ...decision, dryRun: true }));
+    if (dryRun) return inFlight.map(({ decision }) => ({ ...decision, dryRun: true }));
     const eligible = evaluated
       .filter(({ decision }) => decision.eligible)
       .sort((a, b) => (a.item.issueNumber ?? 0) - (b.item.issueNumber ?? 0));
@@ -398,7 +399,7 @@ export class HarnessOrchestrator {
     while (!input.signal?.aborted) {
       const results = await this.pollOnce(input.dryRun === true);
       for (const result of results) process.stdout.write(`${JSON.stringify(result)}\n`);
-      if (results.length === 0) this.log("No tickets were picked up in this poll cycle.");
+      if (!results.some((result) => result.runId)) this.log("No tickets were picked up in this poll cycle.");
       if (input.once) {
         this.log("Single poll cycle finished.");
         return;
