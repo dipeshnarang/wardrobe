@@ -1,0 +1,416 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { HarnessConfig } from "./config.js";
+import { ClaimStore } from "./claims.js";
+import { evaluateEligibility, normalizeProvider, type ProjectItem } from "./eligibility.js";
+import { GitHubClient } from "./github.js";
+import { CliAgentProvider } from "./providers.js";
+import { IMPLEMENTATION_SEQUENCE, retryTarget, SPEC_PAIR, PLAN_PAIR, type Role } from "./roles.js";
+import { redactError, redact } from "./redact.js";
+import { assertPrBody } from "./templates.js";
+import { enforceSecurityPolicy, type Verdict } from "./verdict.js";
+import { runVerification, type VerificationResult } from "./verification.js";
+import { parseGitHubRepository, repositoryAllowed } from "./repo-identity.js";
+import { runProcess } from "./process.js";
+import { WorkspaceManager } from "./workspace.js";
+import { assertTransition } from "./transitions.js";
+
+export type RunDecision = {
+  issueNumber: number;
+  title: string;
+  eligible: boolean;
+  reasons: string[];
+  dryRun: boolean;
+  runId?: string;
+  pullRequest?: string;
+};
+
+type OrchestratorDependencies = {
+  github?: Pick<GitHubClient, "assertAuthenticated" | "loadProject" | "setStatus" | "setText" | "setNumber" | "addIssueComment" | "pullRequestState" | "createDraftPullRequest">;
+  claims?: ClaimStore;
+  providers?: Pick<CliAgentProvider, "run">;
+  root?: string;
+};
+
+function makeRunId(): string {
+  return `run_${Date.now()}_${crypto.randomBytes(5).toString("hex")}`;
+}
+
+function errorText(error: unknown): string {
+  return redactError(error).slice(0, 2000);
+}
+
+export class HarnessOrchestrator {
+  readonly github: Pick<GitHubClient, "assertAuthenticated" | "loadProject" | "setStatus" | "setText" | "setNumber" | "addIssueComment" | "pullRequestState" | "createDraftPullRequest">;
+  readonly claims: ClaimStore;
+  readonly providers: Pick<CliAgentProvider, "run">;
+  private readonly root: string;
+
+  constructor(private readonly config: HarnessConfig, dependencies: OrchestratorDependencies = {}) {
+    this.root = dependencies.root ?? process.cwd();
+    this.github = dependencies.github ?? new GitHubClient(config);
+    this.claims = dependencies.claims ?? new ClaimStore(path.resolve(this.root, config.state.database));
+    this.providers = dependencies.providers ?? new CliAgentProvider(config);
+  }
+
+  close(): void {
+    this.claims.close();
+  }
+
+  private async preflight(): Promise<string> {
+    const workspace = new WorkspaceManager(this.root);
+    await workspace.headSha();
+    const worktreeStatus = await runProcess("git", ["status", "--porcelain"], { cwd: this.root, timeoutMs: 15_000, maxOutputBytes: this.config.max_process_output_bytes });
+    if (worktreeStatus.code !== 0) throw new Error("could not inspect repository worktree status");
+    if (worktreeStatus.stdout.trim()) throw new Error("poller requires a clean committed checkout; commit or move local changes before starting it");
+    const remoteUrl = await workspace.originUrl();
+    const identity = remoteUrl ? parseGitHubRepository(remoteUrl) : null;
+    if (!repositoryAllowed(identity, this.config.repository_allowlist)) {
+      throw new Error("origin is missing or not in the repository allowlist");
+    }
+    const configured = `${this.config.github.owner}/${this.config.github.repository}`.toLowerCase();
+    if (identity?.toLowerCase() !== configured) throw new Error("origin does not match the configured GitHub repository");
+    const fetch = await runProcess("git", [
+      "fetch", "--no-tags", "origin", `refs/heads/${this.config.pr.base_branch}:refs/remotes/origin/${this.config.pr.base_branch}`,
+    ], { cwd: this.root, timeoutMs: 120_000, maxOutputBytes: this.config.max_process_output_bytes });
+    if (fetch.code !== 0) throw new Error(`could not fetch configured base branch: ${errorText(fetch.stderr || fetch.stdout)}`);
+    await this.github.assertAuthenticated();
+    const project = await this.github.loadProject();
+    for (const required of [this.config.fields.status, this.config.fields.execution_agent, "Execution Run", "Retry Count", "PR Link / failure summary"]) {
+      if (!project.fields.some((field) => field.name === required)) throw new Error(`GitHub Project is missing the '${required}' field`);
+    }
+    const status = project.fields.find((field) => field.name === this.config.fields.status);
+    for (const required of ["Blocked", "To Do", "Implement", "In Progress", "In Review", "Done"]) {
+      if (!status?.options?.some((option) => option.name === required)) throw new Error(`GitHub Project Status is missing '${required}'`);
+    }
+    const agent = project.fields.find((field) => field.name === this.config.fields.execution_agent);
+    for (const required of ["Human", "Claude", "Codex"]) {
+      if (!agent?.options?.some((option) => option.name === required)) throw new Error(`Execution Agent is missing '${required}'`);
+    }
+    return identity as string;
+  }
+
+  private decision(item: ProjectItem, repository: string, phase: "pick" | "recheck", now = Date.now()): RunDecision {
+    const claim = this.claims.get(item.id);
+    const activeRun = claim?.state === "active" && claim.leaseExpiresAt > now;
+    const eligibility = evaluateEligibility(item, { config: this.config, phase, activeRun, repository });
+    return { issueNumber: item.issueNumber ?? 0, title: item.title, eligible: eligibility.eligible, reasons: eligibility.reasons, dryRun: false };
+  }
+
+  async inspectIssue(issueNumber?: number, dryRun = false): Promise<RunDecision[]> {
+    const repository = await this.preflight();
+    const project = await this.github.loadProject();
+    const items = project.items.filter((item) => issueNumber === undefined || item.issueNumber === issueNumber);
+    if (issueNumber !== undefined && items.length === 0) throw new Error(`issue #${issueNumber} is not in the configured project`);
+    return items.map((item) => ({ ...this.decision(item, repository, "pick"), dryRun }));
+  }
+
+  async runIssue(issueNumber: number, dryRun = false): Promise<RunDecision> {
+    const repository = await this.preflight();
+    const project = await this.github.loadProject();
+    const item = project.items.find((candidate) => candidate.issueNumber === issueNumber);
+    if (!item) throw new Error(`issue #${issueNumber} is not in the configured project`);
+    const initialDecision = this.decision(item, repository, "pick");
+    if (dryRun || !initialDecision.eligible) return { ...initialDecision, dryRun };
+
+    const provider = normalizeProvider(item.executionAgent);
+    if (!provider) return { ...initialDecision, eligible: false, reasons: ["execution-agent-not-allowed"], dryRun: false };
+    const runId = makeRunId();
+    const claim = this.claims.tryClaim({
+      projectItemId: item.id,
+      runId,
+      issueId: String(item.issueNumber),
+      provider,
+      idempotencyKey: `${item.id}:${runId}`,
+      leaseSeconds: this.config.claim.lease_seconds,
+      now: Date.now(),
+      repository,
+      branch: null,
+      concurrency: this.config.concurrency,
+      processId: process.pid,
+      workerHost: os.hostname(),
+    });
+    if (!claim.acquired) return { ...initialDecision, eligible: false, reasons: [claim.reason ?? "claim-unavailable"], dryRun: false };
+
+    let worktreePath: string | null = null;
+    let runDirectory = path.resolve(this.root, ".harness", "runs", runId);
+    let heartbeat: NodeJS.Timeout | null = null;
+    let retryCount = 0;
+    let statusChanged = false;
+    try {
+      const fresh = await this.github.loadProject();
+      const freshItem = fresh.items.find((candidate) => candidate.id === item.id);
+      if (!freshItem) throw new Error("project item disappeared after claim");
+      const rechecked = evaluateEligibility(freshItem, { config: this.config, phase: "recheck", activeRun: false, repository });
+      if (!rechecked.eligible) throw new Error(`eligibility changed after claim: ${rechecked.reasons.join(", ")}`);
+      assertTransition(freshItem.status, this.config.active_status);
+      await this.github.setStatus(item.id, this.config.active_status);
+      statusChanged = true;
+      await this.github.setText(item.id, "Execution Run", runId);
+      await this.github.setNumber(item.id, "Retry Count", 0);
+      const workspace = new WorkspaceManager(this.root);
+      const created = await workspace.create(runId, `origin/${this.config.pr.base_branch}`);
+      worktreePath = created.path;
+      runDirectory = path.join(worktreePath, ".harness", "runs", runId);
+      fs.mkdirSync(runDirectory, { recursive: true });
+      this.claims.updateRun(item.id, runId, { branch: created.branch });
+      heartbeat = setInterval(() => {
+        try {
+          this.claims.heartbeat(item.id, runId, Date.now(), this.config.claim.lease_seconds);
+        } catch {
+          // The next gate update will fail closed if the lease has been lost.
+        }
+      }, this.config.claim.heartbeat_seconds * 1000);
+      heartbeat.unref();
+
+      const context = [
+        `Repository: ${repository}`,
+        `Base branch: ${this.config.pr.base_branch}`,
+        `Configured checks: lint, typecheck, tests, coverage, build, security.`,
+        "Use the repository's conventions. All changes stay in the isolated worktree.",
+      ].join("\n");
+      const issueInput = {
+        issueNumber,
+        issueTitle: item.title,
+        issueBody: item.body,
+        worktree: worktreePath,
+        runDirectory,
+        context,
+      };
+      const failed = (verdict: Verdict) => verdict.verdict !== "PASS";
+      const providerContext = (summary: string) => `${context}\nPrevious gate findings to address:\n${redact(summary)}`;
+      const roleWithContext = async (role: Role, extra = ""): Promise<Verdict> => {
+        this.claims.updateRun(item.id, runId, { currentGate: role, retryCount });
+        await this.github.setNumber(item.id, "Retry Count", retryCount);
+        this.claims.recordAudit(runId, item.id, "gate_started", redact(role), Date.now());
+        const verdict = enforceSecurityPolicy(await this.providers.run(provider, {
+          ...issueInput,
+          role,
+          runId,
+          context: extra ? providerContext(extra) : context,
+        }), this.config.security);
+        this.claims.recordAudit(runId, item.id, "gate_finished", JSON.stringify({ role, verdict: verdict.verdict, summary: redact(verdict.summary) }), Date.now());
+        return verdict;
+      };
+      const runPair = async (pair: readonly [Role, Role]): Promise<void> => {
+        let previous = "";
+        for (let attempt = 0; attempt <= this.config.max_retries; attempt += 1) {
+          const producer = await roleWithContext(pair[0], previous);
+          if (failed(producer)) {
+            if (attempt >= this.config.max_retries) throw new Error(`${pair[0]} failed after ${attempt} corrections: ${producer.summary}`);
+            retryCount += 1;
+            previous = producer.summary;
+            continue;
+          }
+          const review = await roleWithContext(pair[1], previous);
+          if (!failed(review)) return;
+          if (attempt >= this.config.max_retries) throw new Error(`${pair[1]} failed after ${attempt} corrections: ${review.summary}`);
+          retryCount += 1;
+          previous = review.summary;
+        }
+      };
+      await runPair(SPEC_PAIR);
+      await runPair(PLAN_PAIR);
+
+      const runImplementation = async (startIndex = 0, previous = ""): Promise<void> => {
+        const gateRetries = new Map<Role, number>();
+        let index = startIndex;
+        let correction = previous;
+        while (index < IMPLEMENTATION_SEQUENCE.length) {
+          const role = IMPLEMENTATION_SEQUENCE[index];
+          const verdict = await roleWithContext(role, correction);
+          correction = "";
+          if (!failed(verdict)) {
+            index += 1;
+            continue;
+          }
+          const target = retryTarget(role, verdict.findings.map((finding) => finding.code ?? ""));
+          const used = gateRetries.get(role) ?? 0;
+          if (used >= this.config.max_retries) throw new Error(`${role} failed after ${used} corrections: ${verdict.summary}`);
+          gateRetries.set(role, used + 1);
+          retryCount += 1;
+          correction = verdict.summary;
+          index = Math.max(0, IMPLEMENTATION_SEQUENCE.indexOf(target));
+        }
+      };
+      await runImplementation();
+
+      const baseRef = `origin/${this.config.pr.base_branch}`;
+      let verification: VerificationResult;
+      for (let attempt = 0; ; attempt += 1) {
+        const stageChanges = await runProcess("git", ["add", "-A"], {
+          cwd: worktreePath,
+          timeoutMs: 30_000,
+          maxOutputBytes: this.config.max_process_output_bytes,
+        });
+        if (stageChanges.code !== 0) throw new Error(`could not stage changes for verification: ${errorText(stageChanges.stderr || stageChanges.stdout)}`);
+        const stage = await runVerification(this.config, { cwd: worktreePath, runDirectory, baseRef });
+        verification = stage;
+        if (stage.passed) break;
+        if (attempt >= this.config.max_retries) throw new Error(`deterministic checks failed after ${attempt} corrections`);
+        retryCount += 1;
+        const implementationFailure = stage.checks.some((check) => check.name !== "tests" && check.name !== "coverage" && !check.passed);
+        const targetIndex = implementationFailure ? 0 : 1;
+        await runImplementation(targetIndex, `Verification findings:\n${stage.checks.filter((check) => !check.passed).map((check) => `${check.name}: ${check.summary}`).join("\n")}`);
+      }
+      this.claims.updateRun(item.id, runId, { currentGate: "pr-agent", retryCount });
+      const prVerdict = await roleWithContext("pr-agent", JSON.stringify(verification));
+      if (failed(prVerdict)) throw new Error(`pr-agent failed: ${prVerdict.summary}`);
+      const prArtifact = path.join(runDirectory, "pr.md");
+      const prBody = fs.readFileSync(prArtifact, "utf8");
+      const missingPrContent = assertPrBody(prBody, issueNumber);
+      if (missingPrContent.length) throw new Error(`PR artifact missing required sections: ${missingPrContent.join(", ")}`);
+
+      const add = await runProcess("git", ["add", "-A"], { cwd: worktreePath, timeoutMs: 30_000, maxOutputBytes: this.config.max_process_output_bytes });
+      if (add.code !== 0) throw new Error(`could not stage verified changes: ${errorText(add.stderr || add.stdout)}`);
+      const checksums = fs.readdirSync(runDirectory).filter((name) => name.endsWith(".md") || name.endsWith(".json"));
+      fs.writeFileSync(path.join(runDirectory, "artifact-index.json"), `${JSON.stringify(checksums.sort(), null, 2)}\n`);
+      const committed = await workspace.commit(worktreePath, `feat(#${issueNumber}): ${item.title}`);
+      await workspace.push(worktreePath, created.branch);
+      this.claims.updateRun(item.id, runId, { currentGate: "draft-pr" });
+      const pullRequest = await this.github.createDraftPullRequest({ title: item.title, body: prBody, branch: created.branch });
+      const prMatch = /\/pull\/(\d+)/.exec(pullRequest);
+      if (!prMatch) throw new Error("GitHub did not return a draft pull request URL");
+      this.claims.markPullRequest(item.id, runId, pullRequest);
+      this.claims.updateRun(item.id, runId, { currentGate: null, retryCount, finalOutcome: "passed" });
+      await this.github.setText(item.id, "PR Link / failure summary", pullRequest);
+      await this.github.setText(item.id, "Execution Run", runId);
+      assertTransition(this.config.active_status, this.config.review_status);
+      await this.github.setStatus(item.id, this.config.review_status);
+      this.claims.recordAudit(runId, item.id, "completed", JSON.stringify({ pullRequest, commit: committed, branch: created.branch }), Date.now());
+      return { ...initialDecision, eligible: true, reasons: [], dryRun: false, runId, pullRequest };
+    } catch (error) {
+      const summary = errorText(error);
+      const failDir = runDirectory;
+      fs.mkdirSync(failDir, { recursive: true });
+      fs.writeFileSync(path.join(failDir, "failure.md"), `# Harness run blocked\n\n${summary}\n`);
+      this.claims.updateRun(item.id, runId, { currentGate: "blocked", retryCount, finalOutcome: "blocked" });
+      this.claims.recordAudit(runId, item.id, "blocked", summary, Date.now());
+      try {
+        if (statusChanged) {
+          assertTransition(this.config.active_status, this.config.failure_status);
+          await this.github.setStatus(item.id, this.config.failure_status);
+        }
+        await this.github.setText(item.id, "PR Link / failure summary", summary);
+        await this.github.setText(item.id, "Execution Run", runId);
+        await this.github.setNumber(item.id, "Retry Count", retryCount);
+        await this.github.addIssueComment(issueNumber, `Harness run ${runId} is blocked.\n\n${summary}`);
+      } catch (reportError) {
+        fs.appendFileSync(path.join(failDir, "failure.md"), `\nGitHub report update also failed: ${errorText(reportError)}\n`);
+      }
+      return { ...initialDecision, eligible: true, reasons: [summary], dryRun: false, runId };
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
+      if (worktreePath) {
+        const rootRunDirectory = path.resolve(this.root, ".harness", "runs", runId);
+        if (fs.existsSync(runDirectory) && runDirectory !== rootRunDirectory) {
+          fs.mkdirSync(rootRunDirectory, { recursive: true });
+          fs.cpSync(runDirectory, rootRunDirectory, { recursive: true, force: true });
+        }
+        try {
+          await new WorkspaceManager(this.root).remove(runId);
+        } catch (cleanupError) {
+          fs.appendFileSync(path.join(rootRunDirectory, "failure.md"), `\nWorktree cleanup failed: ${errorText(cleanupError)}\n`);
+        }
+      }
+      try {
+        const active = this.claims.get(item.id);
+        if (active?.state === "active" && active.runId === runId) this.claims.release(item.id, runId, Date.now());
+      } catch {
+        // Preserve the claim for explicit recovery when release state is uncertain.
+      }
+    }
+  }
+
+  async pollOnce(dryRun = false): Promise<RunDecision[]> {
+    const repository = await this.preflight();
+    const project = await this.github.loadProject();
+    const evaluated = project.items.map((item) => ({ item, decision: this.decision(item, repository, "pick") }));
+    if (dryRun) return evaluated.map(({ decision }) => ({ ...decision, dryRun: true }));
+    const eligible = evaluated
+      .filter(({ decision }) => decision.eligible)
+      .sort((a, b) => (a.item.issueNumber ?? 0) - (b.item.issueNumber ?? 0));
+    const results: RunDecision[] = [];
+    for (const { item } of eligible) {
+      if (this.claims.countActive(Date.now()) >= this.config.concurrency) break;
+      if (item.issueNumber === null) continue;
+      results.push(await this.runIssue(item.issueNumber));
+    }
+    return results;
+  }
+
+  async poll(input: { once: boolean; dryRun?: boolean; intervalSeconds?: number; signal?: AbortSignal }): Promise<void> {
+    const intervalMs = (input.intervalSeconds ?? this.config.poll_seconds) * 1000;
+    while (!input.signal?.aborted) {
+      const results = await this.pollOnce(input.dryRun === true);
+      for (const result of results) process.stdout.write(`${JSON.stringify(result)}\n`);
+      if (input.once) return;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, intervalMs);
+        input.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          resolve();
+        }, { once: true });
+      });
+    }
+  }
+
+  async recoverExpired(confirmInactive = false): Promise<{ recovered: number; deferred: number }> {
+    await this.preflight();
+    const project = await this.github.loadProject();
+    let recovered = 0;
+    let deferred = 0;
+    for (const claim of this.claims.listExpired(Date.now())) {
+      if (!confirmInactive) {
+        deferred += 1;
+        continue;
+      }
+      if (claim.processId && claim.workerHost === os.hostname()) {
+        let alive = true;
+        try {
+          process.kill(claim.processId, 0);
+        } catch (error) {
+          alive = (error as NodeJS.ErrnoException).code === "EPERM";
+        }
+        if (alive) {
+          deferred += 1;
+          continue;
+        }
+      }
+      const item = project.items.find((candidate) => candidate.id === claim.projectItemId);
+      if (item && item.issueNumber && item.status === this.config.active_status) {
+        assertTransition(item.status, this.config.failure_status);
+        await this.github.setStatus(item.id, this.config.failure_status);
+        const message = `Expired harness lease ${claim.runId}; operator confirmed the prior worker is inactive. Manual review is required before retry.`;
+        await this.github.setText(item.id, "PR Link / failure summary", redact(message));
+        await this.github.addIssueComment(item.issueNumber, message);
+      }
+      this.claims.updateRun(claim.projectItemId, claim.runId, { currentGate: "recovered-stale-lease", finalOutcome: "blocked" });
+      this.claims.release(claim.projectItemId, claim.runId, Date.now());
+      recovered += 1;
+    }
+    return { recovered, deferred };
+  }
+
+  async syncMerged(): Promise<number> {
+    await this.preflight();
+    const project = await this.github.loadProject();
+    let synced = 0;
+    for (const item of project.items) {
+      if (item.status !== this.config.review_status) continue;
+      const match = /\/pull\/(\d+)/.exec(item.prLink ?? "");
+      if (!match) continue;
+      const pr = await this.github.pullRequestState(Number(match[1]));
+      if (!pr.mergedAt) continue;
+      assertTransition(item.status, this.config.done_status);
+      await this.github.setStatus(item.id, this.config.done_status);
+      const claim = this.claims.get(item.id);
+      if (claim?.state === "active") this.claims.release(item.id, claim.runId, Date.now());
+      if (claim) this.claims.recordAudit(claim.runId, item.id, "merged_sync", JSON.stringify({ pr: pr.url, mergedAt: pr.mergedAt }), Date.now());
+      synced += 1;
+    }
+    return synced;
+  }
+}

@@ -1,0 +1,54 @@
+# Canonical harness contract. Status names and coverage policy are required as written.
+project: digital-wardrobe
+providers:
+  - claude
+  - codex
+trigger_status: Implement
+active_status: In Progress
+review_status: In Review
+failure_status: Blocked
+done_status: Done
+max_retries: 2
+concurrency: 1
+coverage:
+  overall_lines_min_exclusive: 80
+  overall_branches_min_exclusive: 80
+  changed_lines_min_exclusive: 80
+  baseline_exception:
+    approved: false
+    reason: ""
+    expires: ""
+security:
+  unresolved_critical: 0
+  unresolved_high: 0
+pr:
+  draft: true
+  auto_merge: false
+  base_branch: main
+repository_allowlist:
+  - dipeshnarang/wardrobe
+fields:
+  status: Status
+  execution_agent: Execution Agent
+github:
+  owner: dipeshnarang
+  owner_type: user
+  project_number: 1
+  repository: wardrobe
+claim:
+  lease_seconds: 900
+  heartbeat_seconds: 60
+state:
+  database: .harness/state.sqlite
+providers_cli:
+  claude:
+    command: claude
+    # Verified against Claude Code 2.1.121 --help.
+    version: "2.1.121"
+  codex:
+    command: codex
+    # Version of the installed @openai/codex CLI. Flags are checked against `codex exec --help` at launch.
+    version: "0.180.0"
+poll_seconds: 60
+provider_timeout_seconds: 1800
+max_process_output_bytes: 2000000

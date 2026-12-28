@@ -1,0 +1,32 @@
+name: Harness project sync
+on:
+  pull_request:
+    types: [closed]
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: harness-project-sync
+  cancel-in-progress: false
+jobs:
+  sync-merged:
+    if: github.event_name != 'pull_request' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Require GitHub Projects credential
+        env:
+          GH_TOKEN: ${{ secrets.HARNESS_GH_TOKEN }}
+        run: test -n "$GH_TOKEN"
+      - name: Synchronize merged pull requests to Done
+        env:
+          GH_TOKEN: ${{ secrets.HARNESS_GH_TOKEN }}
+        run: npm run harness:sync-merged

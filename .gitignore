@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+.harness/runs/
+.harness/worktrees/
+.harness/*.sqlite
+.harness/*.sqlite-journal
+.harness/*.sqlite-wal
+.harness/*.sqlite-shm
+*.tsbuildinfo
+.DS_Store

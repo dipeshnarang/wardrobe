@@ -1,0 +1,40 @@
+{
+  "name": "digital-wardrobe",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "lint": "eslint scripts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "build": "tsc -p tsconfig.build.json",
+    "security": "npm audit --audit-level=high",
+    "harness:verify": "node --import tsx scripts/harness/cli.ts verify",
+    "harness:verify-project": "node --import tsx scripts/harness/cli.ts verify-project",
+    "harness:generate-wrappers": "node --import tsx scripts/harness/cli.ts generate-wrappers",
+    "harness:implement": "node --import tsx scripts/harness/cli.ts implement",
+    "harness:poll": "node --import tsx scripts/harness/cli.ts poll",
+    "harness:recover": "node --import tsx scripts/harness/cli.ts recover",
+    "harness:sync-merged": "node --import tsx scripts/harness/cli.ts sync-merged",
+    "harness:protect": "node --import tsx scripts/harness/cli.ts configure-branch-protection"
+  },
+  "dependencies": {
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "yaml": "^2.7.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.17.0",
+    "@types/node": "^24.10.1",
+    "@vitest/coverage-v8": "^5.1.2",
+    "eslint": "^9.17.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "typescript-eslint": "^8.18.2",
+    "vitest": "^5.1.2"
+  }
+}
