@@ -77,6 +77,16 @@ export class WorkspaceManager {
       if (currentBranch.code !== 0 || currentBranch.stdout.trim() !== branch) {
         throw new Error(`ticket worktree is on an unexpected branch: ${worktree}`);
       }
+      const status = await this.runner("git", ["status", "--porcelain"], worktree);
+      if (status.code !== 0) throw new Error("could not inspect ticket worktree before syncing its base branch");
+      if (status.stdout.trim()) {
+        await this.commit(worktree, `checkpoint(#${issueNumber}): preserve work before syncing base`);
+      }
+      const synced = await this.runner("git", ["merge", "--no-edit", baseRef], worktree);
+      if (synced.code !== 0) {
+        await this.runner("git", ["merge", "--abort"], worktree);
+        throw new Error(`could not update ticket worktree from ${baseRef}: ${synced.stderr || synced.stdout || "merge failed"}`);
+      }
       this.linkNodeModules(worktree);
       return { path: worktree, branch, reused: true };
     }

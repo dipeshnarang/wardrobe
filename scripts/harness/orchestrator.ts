@@ -366,9 +366,17 @@ export class HarnessOrchestrator {
         this.log(`Running deterministic checks for ${this.ticketLabel(item)} (attempt ${attempt + 1}).`);
         const stage = await runVerification(this.config, { cwd: worktreePath, runDirectory, baseRef });
         verification = stage;
-        for (const check of stage.checks) this.log(`Check ${check.name} for ${this.ticketLabel(item)}: ${check.passed ? "passed" : "failed"}${check.summary ? ` — ${check.summary}` : ""}`);
+        for (const check of stage.checks) {
+          const result = check.passed ? "passed" : check.environmental ? "blocked by environment" : "failed";
+          this.log(`Check ${check.name} for ${this.ticketLabel(item)}: ${result}${check.summary ? ` — ${check.summary}` : ""}`);
+        }
         if (stage.passed) break;
-        const implementationFailure = stage.checks.some((check) => check.name !== "tests" && check.name !== "coverage" && !check.passed);
+        const environmentalFailure = stage.checks.find((check) => !check.passed && check.environmental);
+        const implementationCheckFailure = stage.checks.some((check) => !check.passed && !check.environmental);
+        if (environmentalFailure && !implementationCheckFailure) {
+          throw new Error(`${environmentalFailure.name} check is blocked by unavailable external network access; retry when the npm registry is reachable`);
+        }
+        const implementationFailure = stage.checks.some((check) => check.name !== "tests" && check.name !== "coverage" && !check.passed && !check.environmental);
         const targetIndex = implementationFailure ? 0 : 1;
         const verificationFeedback = `Verification findings:\n${stage.checks.filter((check) => !check.passed).map((check) => `${check.name}: ${check.summary}`).join("\n")}`;
         if (attempt >= this.config.max_retries) {

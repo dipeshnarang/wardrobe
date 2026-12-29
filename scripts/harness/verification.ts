@@ -11,6 +11,7 @@ export type CheckResult = {
   passed: boolean;
   exitCode: number;
   summary: string;
+  environmental?: boolean;
 };
 
 export type VerificationResult = {
@@ -34,6 +35,10 @@ function pct(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function isRegistryUnavailable(output: string): boolean {
+  return /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|network is unreachable|could not resolve host|registry\.npmjs\.org/i.test(output);
+}
+
 export async function runVerification(
   config: HarnessConfig,
   input: { cwd: string; runDirectory: string; baseRef: string; runner?: Runner },
@@ -51,7 +56,8 @@ export async function runVerification(
       : outputExceeded
         ? "command output exceeded the configured limit"
         : redact(`${result.stdout}\n${result.stderr}`).trim().slice(-6000);
-    checks.push({ name, command: ["npm", ...command], passed, exitCode: result.code, summary });
+    const environmental = name === "security" && !passed && isRegistryUnavailable(summary);
+    checks.push({ name, command: ["npm", ...command], passed, exitCode: result.code, summary, ...(environmental ? { environmental: true } : {}) });
   }
 
   let lines: number | null = null;
@@ -110,7 +116,7 @@ export async function runVerification(
     "",
     `Coverage: lines ${lines ?? "unavailable"}%, branches ${branches ?? "unavailable"}%, changed lines ${changedLines?.toFixed(2) ?? "unavailable"}% (${changedTotal ?? 0} measured).`,
     "",
-    ...checks.map((check) => `- ${check.passed ? "PASS" : "FAIL"} ${check.name}: ${check.summary || "ok"}`),
+    ...checks.map((check) => `- ${check.passed ? "PASS" : check.environmental ? "BLOCKED (environment)" : "FAIL"} ${check.name}: ${check.summary || "ok"}`),
     "",
   ].join("\n"));
   return result;
