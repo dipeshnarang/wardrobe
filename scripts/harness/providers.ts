@@ -125,7 +125,7 @@ export class CliAgentProvider {
     } else {
       const outputPath = path.join(input.runDirectory, `${input.role}-codex-output.json`);
       result = await this.runner(this.config.providers_cli.codex.command, [
-        "exec", "--json", "--sandbox", "workspace-write", "--approve-for-me", "--no-subagents", "--ephemeral",
+        "exec", "--json", "--approve-for-me", "--no-subagents", "--ephemeral",
         "--output-schema", schemaPath, "--output-last-message", outputPath, "-C", input.worktree, prompt,
       ], options);
       if (fs.existsSync(outputPath)) result.stdout = fs.readFileSync(outputPath, "utf8");
