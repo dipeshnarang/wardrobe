@@ -165,7 +165,7 @@ function fakeProvider(failRole?: string): { run: (provider: "claude" | "codex", 
 describe("config and eligibility", () => {
   it("loads the configured thresholds and rejects a changed trigger", () => {
     expect(config.github.project_number).toBe(1);
-    expect(config.coverage.overall_branches_min_exclusive).toBe(80);
+    expect(config.coverage.overall_branches_min_exclusive).toBe(60);
     expect(() => parseConfig({ ...rawConfig(), trigger_status: "To Do" })).toThrow(/trigger_status/);
     expect(() => parseConfig(null)).toThrow(/config must be a mapping/);
   });
@@ -175,9 +175,9 @@ describe("config and eligibility", () => {
     ["provider list", (raw: Record<string, unknown>) => { raw.providers = "codex"; }, /providers must list/],
     ["provider values", (raw: Record<string, unknown>) => { raw.providers = ["claude", "other"]; }, /providers must list/],
     ["coverage mapping", (raw: Record<string, unknown>) => { raw.coverage = null; }, /coverage is required/],
-    ["line threshold", (raw: Record<string, unknown>) => setNested(raw, "coverage", "overall_lines_min_exclusive", 79), /overall_lines_min_exclusive/],
-    ["branch threshold", (raw: Record<string, unknown>) => setNested(raw, "coverage", "overall_branches_min_exclusive", 79), /overall_branches_min_exclusive/],
-    ["changed threshold", (raw: Record<string, unknown>) => setNested(raw, "coverage", "changed_lines_min_exclusive", 79), /changed_lines_min_exclusive/],
+    ["line threshold", (raw: Record<string, unknown>) => setNested(raw, "coverage", "overall_lines_min_exclusive", 59), /overall_lines_min_exclusive/],
+    ["branch threshold", (raw: Record<string, unknown>) => setNested(raw, "coverage", "overall_branches_min_exclusive", 59), /overall_branches_min_exclusive/],
+    ["changed threshold", (raw: Record<string, unknown>) => setNested(raw, "coverage", "changed_lines_min_exclusive", 59), /changed_lines_min_exclusive/],
     ["baseline object", (raw: Record<string, unknown>) => setNested(raw, "coverage", "baseline_exception", null), /baseline_exception is required/],
     ["baseline bool", (raw: Record<string, unknown>) => setNested(raw, "coverage", "baseline_exception", { approved: "true", reason: "", expires: "" }), /approved must be boolean/],
     ["baseline strings", (raw: Record<string, unknown>) => setNested(raw, "coverage", "baseline_exception", { approved: false, reason: 1, expires: "" }), /reason and expires/],

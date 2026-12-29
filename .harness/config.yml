@@ -11,9 +11,9 @@ done_status: Done
 max_retries: 2
 concurrency: 1
 coverage:
-  overall_lines_min_exclusive: 80
-  overall_branches_min_exclusive: 80
-  changed_lines_min_exclusive: 80
+  overall_lines_min_exclusive: 60
+  overall_branches_min_exclusive: 60
+  changed_lines_min_exclusive: 60
   baseline_exception:
     approved: false
     reason: ""

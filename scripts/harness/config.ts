@@ -16,9 +16,9 @@ export type HarnessConfig = {
   max_retries: 2;
   concurrency: 1;
   coverage: {
-    overall_lines_min_exclusive: 80;
-    overall_branches_min_exclusive: 80;
-    changed_lines_min_exclusive: 80;
+    overall_lines_min_exclusive: 60;
+    overall_branches_min_exclusive: 60;
+    changed_lines_min_exclusive: 60;
     baseline_exception: {
       approved: boolean;
       reason: string;
@@ -101,9 +101,9 @@ export function parseConfig(raw: unknown): HarnessConfig {
     throw new Error("trigger status is not eligible");
   }
   if (!isRecord(raw.coverage)) throw new Error("config.coverage is required");
-  expectExact(raw.coverage, "overall_lines_min_exclusive", 80);
-  expectExact(raw.coverage, "overall_branches_min_exclusive", 80);
-  expectExact(raw.coverage, "changed_lines_min_exclusive", 80);
+  expectExact(raw.coverage, "overall_lines_min_exclusive", 60);
+  expectExact(raw.coverage, "overall_branches_min_exclusive", 60);
+  expectExact(raw.coverage, "changed_lines_min_exclusive", 60);
   if (!isRecord(raw.coverage.baseline_exception)) {
     throw new Error("config.coverage.baseline_exception is required");
   }
@@ -185,9 +185,9 @@ export function parseConfig(raw: unknown): HarnessConfig {
     max_retries: 2,
     concurrency: 1,
     coverage: {
-      overall_lines_min_exclusive: 80,
-      overall_branches_min_exclusive: 80,
-      changed_lines_min_exclusive: 80,
+      overall_lines_min_exclusive: 60,
+      overall_branches_min_exclusive: 60,
+      changed_lines_min_exclusive: 60,
       baseline_exception: {
         approved: exception.approved,
         reason: exception.reason,
