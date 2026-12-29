@@ -61,6 +61,44 @@ export class WorkspaceManager {
     return { path: worktree, branch };
   }
 
+  async createTicket(issueNumber: number, baseRef = "HEAD"): Promise<{ path: string; branch: string; reused: boolean }> {
+    if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) throw new Error("unsafe issue number for ticket worktree");
+    await this.headSha();
+    const worktreeId = `ticket_${issueNumber}`;
+    const branch = `harness/ticket-${issueNumber}`;
+    const worktree = path.join(this.repoRoot, ".harness", "worktrees", worktreeId);
+    assertSafeWorktree(this.repoRoot, worktree);
+    if (fs.existsSync(worktree)) {
+      const listed = await this.runner("git", ["worktree", "list", "--porcelain"], this.repoRoot);
+      if (listed.code !== 0 || !listed.stdout.includes(`worktree ${worktree}\n`)) {
+        throw new Error(`ticket worktree path exists but is not registered with Git: ${worktree}`);
+      }
+      const currentBranch = await this.runner("git", ["branch", "--show-current"], worktree);
+      if (currentBranch.code !== 0 || currentBranch.stdout.trim() !== branch) {
+        throw new Error(`ticket worktree is on an unexpected branch: ${worktree}`);
+      }
+      this.linkNodeModules(worktree);
+      return { path: worktree, branch, reused: true };
+    }
+
+    const branches = await this.runner("git", ["branch", "--list", branch], this.repoRoot);
+    if (branches.code !== 0) throw new Error("could not inspect ticket branch");
+    fs.mkdirSync(path.dirname(worktree), { recursive: true });
+    const args = branches.stdout.trim()
+      ? ["worktree", "add", worktree, branch]
+      : ["worktree", "add", "-b", branch, worktree, baseRef];
+    const created = await this.runner("git", args, this.repoRoot);
+    if (created.code !== 0) throw new Error(created.stderr || created.stdout || "ticket worktree creation failed");
+    this.linkNodeModules(worktree);
+    return { path: worktree, branch, reused: false };
+  }
+
+  private linkNodeModules(worktree: string): void {
+    const modules = path.join(this.repoRoot, "node_modules");
+    const linked = path.join(worktree, "node_modules");
+    if (fs.existsSync(modules) && !fs.existsSync(linked)) fs.symlinkSync(modules, linked, "dir");
+  }
+
   async commit(worktree: string, message: string): Promise<string> {
     const status = await this.runner("git", ["status", "--porcelain"], worktree);
     if (status.code !== 0) throw new Error(status.stderr || "git status failed");
@@ -98,5 +136,14 @@ export class WorkspaceManager {
     if (!fs.existsSync(worktree)) return;
     const result = await this.runner("git", ["worktree", "remove", "--force", worktree], this.repoRoot);
     if (result.code !== 0) throw new Error(result.stderr || "worktree cleanup failed");
+  }
+
+  async removeTicket(issueNumber: number): Promise<void> {
+    if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) throw new Error("unsafe issue number for ticket worktree");
+    const worktree = path.join(this.repoRoot, ".harness", "worktrees", `ticket_${issueNumber}`);
+    assertSafeWorktree(this.repoRoot, worktree);
+    if (!fs.existsSync(worktree)) return;
+    const result = await this.runner("git", ["worktree", "remove", "--force", worktree], this.repoRoot);
+    if (result.code !== 0) throw new Error(result.stderr || "ticket worktree cleanup failed");
   }
 }

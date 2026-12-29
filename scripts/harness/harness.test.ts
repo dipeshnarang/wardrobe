@@ -77,6 +77,7 @@ function makeRemoteRepo(root: string): { repo: string; remote: string } {
   git(repo, ["config", "user.name", "Harness Test"]);
   git(repo, ["remote", "add", "origin", remote]);
   fs.writeFileSync(path.join(repo, "README.md"), "test repository\n");
+  fs.writeFileSync(path.join(repo, ".gitignore"), ".harness/tickets/\n");
   fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({
     name: "fixture",
     private: true,
@@ -89,7 +90,7 @@ function makeRemoteRepo(root: string): { repo: string; remote: string } {
       security: "node -e \"process.exit(0)\"",
     },
   }));
-  git(repo, ["add", "README.md", "package.json"]);
+  git(repo, ["add", "README.md", ".gitignore", "package.json"]);
   git(repo, ["commit", "-m", "fixture"]);
   git(repo, ["push", "-u", "origin", "main"]);
   return { repo, remote };
@@ -510,7 +511,7 @@ describe("end-to-end harness routing", () => {
     expect(result.pullRequest).toContain("/pull/100");
     expect(github.statuses).toEqual(["In Progress", "In Review"]);
     expect(provider.calls).toContain("security-reviewer");
-    expect(git(repo, ["branch", "--list", "harness/run*"]).trim()).toMatch(/^harness\/run_/);
+    expect(git(repo, ["branch", "--list", "harness/ticket-*"]).trim()).toBe("harness/ticket-12");
     orchestrator.close();
   });
 

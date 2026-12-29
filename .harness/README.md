@@ -44,6 +44,6 @@ For the scheduled merged-PR sync workflow, add a repository secret named `HARNES
 
 ## Failure and recovery
 
-Runs write role artifacts, verdicts, checksums, verification output, and sanitized failure summaries to `.harness/runs/<run-id>/`. Claims are stored in `.harness/state.sqlite`. Recovery requires `--confirm-inactive`; same-host live PIDs are always deferred, and the operator must verify workers on other hosts are stopped before confirming. Inspect and resolve stale claims before retrying.
+Canonical artifacts and `progress.json` are stored in `.harness/tickets/<issue-number>/`; each run also writes a snapshot to `.harness/runs/<run-id>/`. The harness creates or reuses one isolated worktree and branch per ticket. When a Blocked ticket is moved back to Implement, it reads the checkpoint, skips passed gates, and resumes the incomplete gate with saved feedback. Failed worktrees remain available for resume; completed worktrees are removed after the draft PR is recorded. Claims are stored in `.harness/state.sqlite`. Recovery requires `--confirm-inactive`; same-host live PIDs are always deferred, and the operator must verify workers on other hosts are stopped before confirming. Inspect and resolve stale claims before retrying.
 
 Harness-created PRs are always drafts. The harness never merges or closes issues. `npm run harness:protect` checks for at least one required review and one required status check; it does not silently change repository protection settings.
