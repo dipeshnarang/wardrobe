@@ -128,11 +128,18 @@ export class CliAgentProvider {
         "exec", "--json", "--approve-for-me", "--no-subagents", "--ephemeral",
         "--output-schema", schemaPath, "--output-last-message", outputPath, "-C", input.worktree, "-",
       ], { ...options, stdin: prompt });
-      if (fs.existsSync(outputPath)) result.stdout = fs.readFileSync(outputPath, "utf8");
+      if (fs.existsSync(outputPath)) {
+        const lastMessage = fs.readFileSync(outputPath, "utf8");
+        if (lastMessage.trim()) result.stdout = lastMessage;
+      }
     }
     if (result.timedOut) throw new Error(`${provider} ${input.role} timed out`);
     if (result.outputExceeded) throw new Error(`${provider} ${input.role} exceeded the output limit`);
-    if (result.code !== 0) throw new Error(`${provider} ${input.role} failed: ${redactError(result.stderr || result.stdout)}`);
+    if (result.code !== 0) {
+      const diagnostics = [result.stderr, result.stdout].filter((output) => output.trim()).join("\n");
+      const detail = diagnostics ? redactError(diagnostics) : "no stdout or stderr was produced";
+      throw new Error(`${provider} ${input.role} failed with exit code ${result.code}: ${detail}`);
+    }
     const parsed = parseVerdictJson(outputText(result.stdout), input.worktree);
     if (!parsed.ok) throw new Error(`${provider} ${input.role} returned an invalid verdict: ${parsed.errors}`);
     if (!isRole(parsed.verdict.role) || parsed.verdict.role !== input.role || parsed.verdict.runId !== input.runId) {
