@@ -10,7 +10,7 @@ export type Finding = {
   severity: "critical" | "high" | "medium" | "low" | "info";
   location: string;
   message: string;
-  code?: "implementation" | "tests";
+  code: "implementation" | "tests" | null;
 };
 
 export type Verdict = {
@@ -92,7 +92,7 @@ export function failedVerdict(role: Role, runId: string, summary: string, timest
     verdict: "FAIL",
     summary,
     evidence: [{ source: "harness", detail: summary }],
-    findings: [{ severity: "high", location: role, message: summary }],
+    findings: [{ severity: "high", location: role, message: summary, code: null }],
     timestamp,
   };
 }

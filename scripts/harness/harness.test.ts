@@ -304,7 +304,7 @@ describe("artifacts, templates, verdicts and redaction", () => {
     expect(parseVerdictJson(JSON.stringify({ structured_output: verdict })).ok).toBe(true);
     expect(parseVerdictJson("not json").ok).toBe(false);
     expect(failedVerdict("maker", "run_test", "failed").verdict).toBe("FAIL");
-    expect(enforceSecurityPolicy({ ...verdict, verdict: "PASS", findings: [{ severity: "high", location: "api", message: "issue" }] }, { unresolved_critical: 0, unresolved_high: 0 }).verdict).toBe("FAIL");
+    expect(enforceSecurityPolicy({ ...verdict, verdict: "PASS", findings: [{ severity: "high", location: "api", message: "issue", code: null }] }, { unresolved_critical: 0, unresolved_high: 0 }).verdict).toBe("FAIL");
     expect(redact("token=abc123 and ghp_abcdefghijklmnopqrstuvwxyz0123456789")).not.toContain("abc123");
     expect(redactError(new Error("Bearer a-long-secret-token"))).toContain("[REDACTED]");
   });

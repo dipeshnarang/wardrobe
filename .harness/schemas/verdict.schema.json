@@ -26,12 +26,12 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["severity", "location", "message"],
+        "required": ["severity", "location", "message", "code"],
         "properties": {
           "severity": { "enum": ["critical", "high", "medium", "low", "info"] },
           "location": { "type": "string", "minLength": 1 },
           "message": { "type": "string", "minLength": 1 },
-          "code": { "type": "string", "enum": ["implementation", "tests"] }
+          "code": { "type": ["string", "null"], "enum": ["implementation", "tests", null] }
         }
       }
     },
