@@ -11,6 +11,7 @@ export type CommandResult = {
 export type ProcessOptions = {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  stdin?: string;
   timeoutMs?: number;
   maxOutputBytes?: number;
 };
@@ -26,7 +27,7 @@ export async function runProcess(
     const child = spawn(command, args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
     });
     let stdout = "";
     let stderr = "";
@@ -63,6 +64,7 @@ export async function runProcess(
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => append("stdout", chunk));
     child.stderr.on("data", (chunk: string) => append("stderr", chunk));
+    if (options.stdin !== undefined) child.stdin?.end(options.stdin);
     child.on("error", (error) => {
       if (settled) return;
       settled = true;
